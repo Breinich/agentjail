@@ -665,6 +665,10 @@ internal network; if you want one destination, this shape plus one
   host paths or they are errors.
 - **Expecting `mode = "none"` to create a network.** It attaches to the internal
   network you named; create it first (`podman network create --internal …`).
+- **Expecting a borrowed egress network to be created or cleaned up.**
+  `run --network <name>` (or `AGENTJAIL_EGRESS_NETWORK`) borrows an existing
+  network for the gateway's leg: a missing one is refused, and the run never
+  creates, modifies or removes it. Its owner is whatever outlives the run.
 - **Reading the digest as provenance.** The digest pins *which* local image runs;
   it does not attest that the image was built from the commit you think. Reproving
   that is your build's job.

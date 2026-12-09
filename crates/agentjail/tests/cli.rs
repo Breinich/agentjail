@@ -520,6 +520,126 @@ fn run_passes_every_hardening_flag_and_no_host_environment() {
     assert!(!argv.iter().any(|arg| arg == "-t" || arg == "--tty"));
 }
 
+/// A named network is borrowed: the run uses it for the gateway's egress leg,
+/// never creates it and never removes it. `--network` is the first-class
+/// spelling and wins over `AGENTJAIL_EGRESS_NETWORK`, which is the same thing.
+#[test]
+fn a_borrowed_network_is_used_and_never_created_or_removed() {
+    let dir = tmpdir("run-borrowed");
+    let path = write_profile(&dir, "allowlist.toml", ALLOWLIST);
+    let podman = fake_podman(&dir);
+    let networks = dir.join("networks.txt");
+    std::fs::write(&networks, "shared-egress\nenv-egress\n").expect("network list");
+    let log = dir.join("calls.log");
+    let gateway_argv = dir.join("gateway-argv.txt");
+    let output = run_with_env(
+        &[
+            "run",
+            "--no-secrets",
+            "--network",
+            "shared-egress",
+            path.to_str().unwrap(),
+        ],
+        &dir,
+        Some(&podman),
+        &[
+            ("AGENTJAIL_TEST_NETWORKS", networks.to_str().unwrap()),
+            ("AGENTJAIL_TEST_LOG", log.to_str().unwrap()),
+            (
+                "AGENTJAIL_TEST_GATEWAY_ARGV",
+                gateway_argv.to_str().unwrap(),
+            ),
+            ("AGENTJAIL_EGRESS_NETWORK", "env-egress"),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("borrowed network \"shared-egress\""),
+        "{}",
+        stderr(&output)
+    );
+
+    let gateway = recorded_argv(&gateway_argv);
+    let joined = gateway.join(" ");
+    let networks_in_argv: Vec<&str> = gateway
+        .iter()
+        .enumerate()
+        .filter(|(index, arg)| *arg == "--network" && *index + 1 < gateway.len())
+        .map(|(index, _)| gateway[index + 1].as_str())
+        .collect();
+    assert_eq!(
+        networks_in_argv.len(),
+        2,
+        "a borrowed run has one class network and one borrowed leg: {joined}"
+    );
+    assert!(networks_in_argv[0].contains("-model"), "{joined}");
+    assert_eq!(networks_in_argv[1], "shared-egress", "{joined}");
+    assert!(
+        !joined.contains("env-egress"),
+        "--network must win over AGENTJAIL_EGRESS_NETWORK: {joined}"
+    );
+
+    // Only what the run owns is created and removed: its class network. The
+    // borrowed network appears in neither call.
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        calls.contains("network-create agentjail-allowlist-"),
+        "{calls}"
+    );
+    assert!(calls.contains("network-rm agentjail-allowlist-"), "{calls}");
+    assert!(!calls.contains("network-create shared-egress"), "{calls}");
+    assert!(!calls.contains("network-rm shared-egress"), "{calls}");
+}
+
+#[test]
+fn a_borrowed_network_that_does_not_exist_is_refused_before_anything_is_created() {
+    let dir = tmpdir("run-borrowed-missing");
+    let path = write_profile(&dir, "allowlist.toml", ALLOWLIST);
+    let podman = fake_podman(&dir);
+    let log = dir.join("calls.log");
+    let output = run_with_env(
+        &[
+            "run",
+            "--no-secrets",
+            "--network",
+            "gone-egress",
+            path.to_str().unwrap(),
+        ],
+        &dir,
+        Some(&podman),
+        &[("AGENTJAIL_TEST_LOG", log.to_str().unwrap())],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains("the borrowed network \"gone-egress\" does not exist"),
+        "{err}"
+    );
+    assert!(err.contains("podman network create gone-egress"), "{err}");
+    assert!(err.contains("Refusing to create it"), "{err}");
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        calls.is_empty(),
+        "nothing may be created for a network the run was refused: {calls}"
+    );
+}
+
+#[test]
+fn a_named_network_is_refused_for_a_mode_none_profile() {
+    let dir = tmpdir("run-borrowed-none");
+    let path = write_profile(&dir, "minimal.toml", MINIMAL);
+    let podman = fake_podman(&dir);
+    let output = run(
+        &["run", "--network", "shared-egress", path.to_str().unwrap()],
+        &dir,
+        Some(&podman),
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("has no gateway and no egress"), "{err}");
+    assert!(err.contains("network.name"), "{err}");
+}
+
 #[test]
 fn run_no_secrets_injects_nothing() {
     let dir = tmpdir("run-no-secrets");

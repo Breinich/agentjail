@@ -74,8 +74,16 @@ order `run` does it:
   removed on every exit path by the same `Drop` guard that removes secret
   entries (container, then networks in reverse creation order); a `SIGKILL`
   leaves them for the next run of the same profile to prune by dead pid.
-  `AGENTJAIL_EGRESS_NETWORK` names an existing network for the gateway's leg
-  instead of creating one (the proof script uses it).
+  `--network <name>` names an existing network for the gateway's leg instead of
+  creating one, and `AGENTJAIL_EGRESS_NETWORK` is the same thing (the proof
+  script uses it); `--network` wins when both are given, and the env var is not
+  deprecated. **A named network is borrowed**: the run never creates it, never
+  modifies it, never removes it, and leaves no veth, address or rule behind on
+  it. It must already exist — a missing one is refused, naming the network and
+  the fact that its owner was supposed to have created it, rather than created
+  "helpfully" — so its lifecycle belongs to whatever outlives one run. With a
+  borrowed leg the run creates one network of its own, the internal class
+  network, and removes only that.
 
 ### Transport (a requirement, not a nicety)
 

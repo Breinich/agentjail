@@ -199,6 +199,24 @@ pub fn egress_network_create(name: &str) -> Result<(), String> {
     ))
 }
 
+/// Check that a network the run **borrows** exists, without touching it.
+///
+/// A named network is borrowed: the run never creates it, never modifies it and
+/// never removes it, and it must leave nothing behind on it. Its owner is
+/// whatever outlives one run; a missing network is that owner's gap, not a
+/// reason to create one here.
+pub fn require_borrowed_network(name: &str) -> Result<(), String> {
+    // `network ls` rather than `network exists`: one helper, no minimum podman.
+    if network_list()?.iter().any(|existing| existing == name) {
+        return Ok(());
+    }
+    Err(format!(
+        "the borrowed network {name:?} does not exist. A named network is borrowed, not created: \
+         its owner is expected to have created it (podman network create {name}) so that it \
+         outlives this run, and agentjail leaves it exactly as it found it. Refusing to create it."
+    ))
+}
+
 /// Remove a network, ignoring one that is already gone.
 pub fn network_remove(name: &str) -> Result<(), String> {
     let output = podman(&["network", "rm", "-f", name])?;

@@ -235,6 +235,13 @@ struct AuditArgs {
 struct RunArgs {
     /// Profile name or path to a .toml profile.
     profile: String,
+    /// Borrow an existing podman network for the gateway's egress leg instead of
+    /// creating one. A named network is borrowed: the run never creates,
+    /// modifies or removes it, refuses one that does not exist, and leaves it
+    /// exactly as it found it. Wins over AGENTJAIL_EGRESS_NETWORK; refused with
+    /// network.mode = "none", which has no gateway and no egress.
+    #[arg(long, value_name = "NAME")]
+    network: Option<String>,
     /// Launch without injecting any secrets[] entries.
     #[arg(long)]
     no_secrets: bool,
@@ -409,6 +416,18 @@ fn run_command(
         term: env.get("TERM").cloned(),
     };
 
+    // `--network` names the gateway's borrowed egress leg, so it needs a gateway.
+    // A `mode = "none"` jail's own network is the profile's `network.name`, which
+    // is unchanged by this option and was never created by the run either.
+    if args.network.is_some() && profile.network.mode == NetworkMode::None {
+        return Err(
+            "--network names the gateway's egress network, and a profile with network.mode = \"none\" \
+             has no gateway and no egress to give a route out. That jail's own network is \
+             network.name in the profile; drop --network, or use an allowlist profile."
+                .to_string(),
+        );
+    }
+
     match profile.network.mode {
         // Single-route invariant, outside half: verified on every start, not once
         // per profile install, because networks change under you.
@@ -420,8 +439,15 @@ fn run_command(
         // The class side creates the network, so the guard owns it from the
         // moment it exists; the invariant is verified on the network it created.
         NetworkMode::Allowlist => {
-            let (network, gateway_ip) =
-                start_class_side(profile, &profile_name, run_id, env, cwd, &mut cleanup)?;
+            let (network, gateway_ip) = start_class_side(
+                profile,
+                &profile_name,
+                run_id,
+                env,
+                cwd,
+                args.network.as_deref(),
+                &mut cleanup,
+            )?;
             context.network = network;
             context.gateway_ip = Some(gateway_ip);
         }
@@ -841,16 +867,39 @@ fn resolve_class(profile: &Profile, cwd: &Path) -> Result<Option<(PathBuf, Class
 
 /// Everything the class side needs before the jail exists: the class network,
 /// the class gateway on it, and the gateway's address.
+#[allow(clippy::too_many_arguments)]
 fn start_class_side(
     profile: &Profile,
     profile_name: &str,
     run_id: u32,
     env: &BTreeMap<String, String>,
     cwd: &Path,
+    borrowed_network: Option<&str>,
     cleanup: &mut RunCleanup,
 ) -> Result<(String, String), String> {
     let (config_path, config) = resolve_class(profile, cwd)?
         .ok_or_else(|| "class side requested for a profile with no egress class".to_string())?;
+
+    // The gateway's outbound leg can be borrowed. `--network` is the first-class
+    // spelling and wins over `AGENTJAIL_EGRESS_NETWORK`, which stays as the same
+    // thing so existing fleet invocations keep their meaning. A named network is
+    // borrowed: this run never creates it, never modifies it, never removes it,
+    // and leaves no veth, address or rule behind on it. It is checked before
+    // anything is created, because its owner -- whatever outlives this run -- is
+    // the thing expected to have created it.
+    let borrowed = borrowed_network.map(str::to_string).or_else(|| {
+        env.get("AGENTJAIL_EGRESS_NETWORK")
+            .filter(|value| !value.is_empty())
+            .cloned()
+    });
+    if let Some(name) = &borrowed {
+        podman::require_borrowed_network(name)?;
+        eprintln!(
+            "agentjail: gateway egress leg on borrowed network {name:?}: this run does not \
+             create, modify or remove it, and leaves nothing behind on it"
+        );
+    }
+
     let grant = run::effective_grant(profile, &config);
     if grant.is_empty() {
         // Legitimate, and loud: a profile that asks for nothing gets nothing,
@@ -880,13 +929,10 @@ fn start_class_side(
     let posture = podman::verify_network(&network)?;
     eprintln!("agentjail: preflight OK: {}", posture.describe());
 
-    // The gateway's own outbound leg: its own network, created for this run, not
-    // the host's shared default bridge. The jail never joins it.
-    let egress_network = match env
-        .get("AGENTJAIL_EGRESS_NETWORK")
-        .filter(|value| !value.is_empty())
-    {
-        Some(name) => name.clone(),
+    // The gateway's own outbound leg: by default its own network, created for
+    // this run, not the host's shared default bridge. The jail never joins it.
+    let egress_network = match borrowed {
+        Some(name) => name,
         None => {
             let name = lifecycle::egress_network_name(profile_name, run_id);
             podman::egress_network_create(&name)?;

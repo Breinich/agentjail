@@ -25,6 +25,11 @@ C -> P : network create &#45;&#45;internal &#45;&#45;disable-dns &#45;&#45;ipv6=
 P --> C : the network, or the error that stops the run
 C -> P : network create &#45;&#45;ipv6=false <profile>-<pid>-egress
 P --> C : the network, or the error that stops the run
+note right of C
+  Unless the caller named one (--network, or AGENTJAIL_EGRESS_NETWORK): a named
+  network is borrowed. It must already exist, and the run never creates,
+  modifies or removes it.
+end note
 C -> P : network inspect <profile>-<pid>-<class>
 P --> C : internal, one subnet, IPv4 only
 note over C
@@ -53,7 +58,7 @@ P ->> J : the signal reaches container PID 1,\ntini, which forwards it to the ag
 note over J : grandchildren of the agent are not signalled:\ntini forwards to its direct child only
 J --> P : exit code, or 128 + signal
 P --> C : the same code
-C -> P : remove the gateway, then the egress network,\nthen the class network, on every exit path
+C -> P : remove the gateway, then the egress network it created\n(never a borrowed one), then the class network, on every exit path
 P --> C : removed, or the warning that is printed
 C --> H : exit with the agent's own code
 note over H, J
