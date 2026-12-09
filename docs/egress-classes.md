@@ -287,7 +287,45 @@ the jail's network. The jail is single-homed, so a bypass has nowhere to go; the
 gateway is the only container on the leg it uses.
 
 `AGENTJAIL_EGRESS_NETWORK` overrides it, which is what the proof script does: it
-puts the gateway on the network its fixture target is on.
+puts the gateway on the network its fixture target is on. `agentjail run --network
+<name>` is the first-class spelling of the same thing and wins when both are
+given; the env var is not deprecated.
+
+### A named network is borrowed
+
+That covers the case the run's own leg cannot serve: a network that long-running
+containers already live on (a broker, a TLS terminator, a relay) and that must
+outlive every jail run that reaches them through it. A network's lifecycle
+belongs to whatever outlives the run, so a run that did not create one must not
+end it.
+
+The contract, in full:
+
+- **never created**: the network must already exist. A missing one is refused
+  before anything is created, naming the network and the fact that its owner was
+  expected to create it (`podman network create <name>`) — not created
+  "helpfully" by a run that does not own it.
+- **never modified**: no address, veth, rule or configuration change is made to
+  it. The run's only presence on it is its own gateway container.
+- **never removed**: teardown removes the run's own containers and the per-run
+  internal class network, and nothing else. The borrowed network and everything
+  on it are left exactly as they were found.
+- **nothing left behind**: the gateway container is the one thing the run puts on
+  the borrowed network, and the cleanup guard removes it on every exit path. A
+  `SIGKILL`ed launcher cannot run its guard, so that one container stays until
+  the next run of the same profile prunes it by dead pid — the same documented
+  backstop as for a per-run network, and the borrowed network itself is untouched
+  either way.
+
+What a run still creates when it borrows: the per-run internal class network
+`agentjail-<profile>-<pid>-<class>`, which is where the jail and its gateway meet.
+It is the run's own, and removing it at the end is correct. Rootless podman keeps
+that bridge in the same rootless netns as the borrowed network's bridge, so the
+two are visible together in `podman unshare --rootless-netns ip link` while the
+run lasts; the class bridge is gone afterwards and the borrowed one, with its
+containers, is not. Whether that netns itself is pinned by something long-lived
+is the runtime's business, and the reason an operator's own unit should own the
+borrowed network rather than a transient run scope.
 
 The class allowlist is applied **at that leg too**, not only in the CONNECT
 parser: `agentjail-gateway`'s `egress::dial` is the only function in the process

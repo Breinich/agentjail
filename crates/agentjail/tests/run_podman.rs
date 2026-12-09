@@ -902,3 +902,351 @@ echo done"#
     let _ = podman(&["rm", "-f", &target_name]);
     remove_network(&target_net);
 }
+
+fn network_exists(name: &str) -> bool {
+    podman(&["network", "exists", name]).status.success()
+}
+
+fn started_at(container: &str) -> String {
+    podman_ok(&[
+        "container",
+        "inspect",
+        "--format",
+        "{{.State.StartedAt}}",
+        container,
+    ])
+}
+
+/// Every container configured on one network, running or not: that is what
+/// "attached" means for a network's lifecycle.
+fn containers_on_network(network: &str) -> Vec<String> {
+    podman_ok(&[
+        "ps",
+        "-a",
+        "--filter",
+        &format!("network={network}"),
+        "--format",
+        "{{.Names}}",
+    ])
+    .lines()
+    .map(str::trim)
+    .filter(|line| !line.is_empty())
+    .map(str::to_string)
+    .collect()
+}
+
+fn wait_for_exact_container(name: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if podman_ok(&["ps", "--format", "{{.Names}}"])
+            .lines()
+            .any(|line| line == name)
+        {
+            return true;
+        }
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn wait_for_container_gone(name: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let listed = podman_ok(&["ps", "-a", "--format", "{{.Names}}"]);
+        if !listed.lines().any(|line| line == name) {
+            return true;
+        }
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A named network is borrowed.
+///
+/// The defect this locks down: a run used to create the network its gateway
+/// reached the outside world on, so the network's rootless netns belonged to the
+/// run and went with it when the run ended -- taking every container that merely
+/// shared the network. The fleet's broker and relay containers live on one shared
+/// egress network; a run attaches to that leg by **borrowing** it. The run never
+/// creates it, never modifies it and never removes it, and leaves nothing behind
+/// on it.
+///
+/// Asserted, explicitly and by name: a long-running peer container on the shared
+/// network keeps its `StartedAt`, the network still exists, the borrowed network
+/// ends with the peer as its only attached container -- after a normal run, after
+/// a run whose launcher is SIGKILLed, and after the next run prunes what the
+/// killed one left behind.
+#[test]
+#[ignore = "requires rootless podman, the base and gateway images, ~2 min"]
+fn a_borrowed_egress_network_and_its_peer_survive_a_finished_and_a_killed_run() {
+    let dir = tmpdir("borrowed-network");
+    let digest = image_digest();
+    let shared = network_name("borrowed-shared");
+    let peer_name = format!("borrowed-peer-{}", std::process::id());
+    create_network(&shared, false);
+
+    // A long-running peer on the shared network: the thing whose start time must
+    // not move and which must still be running at the end.
+    let peer = podman(&[
+        "run",
+        "-d",
+        "--rm",
+        "--name",
+        &peer_name,
+        "--network",
+        &shared,
+        IMAGE,
+        "node",
+        "-e",
+        "const net=require('net');net.createServer(s=>s.end('hello\\n')).listen(9001,'0.0.0.0')",
+    ]);
+    assert!(
+        peer.status.success(),
+        "peer container failed: {}",
+        String::from_utf8_lossy(&peer.stderr)
+    );
+    assert!(
+        wait_for_exact_container(&peer_name, Duration::from_secs(30)),
+        "the peer container never started"
+    );
+    let peer_started = started_at(&peer_name);
+    println!("peer {peer_name} on {shared} started at {peer_started}");
+
+    // An operator class whose one destination is the peer, and a profile that
+    // asks for it. The gateway reaches the peer over the borrowed leg, so a
+    // bypass of that leg would show up as the CONNECT failing.
+    let class = "borrowed";
+    let class_dir = dir.join("classes");
+    std::fs::create_dir_all(&class_dir).expect("class dir");
+    let class_path = class_dir.join(format!("{class}.toml"));
+    std::fs::write(
+        &class_path,
+        format!(
+            r#"class = "{class}"
+listen = "0.0.0.0:3128"
+dns = "0.0.0.0:53"
+max_bytes = 268435456
+max_connections = 8
+address_policy = "lan"
+allow = ["{peer_name}:9001"]
+"#
+        ),
+    )
+    .expect("class config");
+    let class_digest =
+        agentjail_core::class::file_digest(&class_path).expect("digest the class config");
+
+    let profile_path = dir.join("borrowed-egress.toml");
+    std::fs::write(
+        &profile_path,
+        format!(
+            r#"version = 1
+workdir = "/work"
+home = "/home/agent"
+
+[image]
+name = "localhost/agentjail-base:1"
+digest = "{digest}"
+
+[network]
+class = "{class}"
+class_dir = "{class_dir}"
+class_digest = "{class_digest}"
+mode = "allowlist"
+dns = "gateway"
+
+[[network.egress]]
+host = "{peer_name}"
+port = 9001
+
+[agent]
+command = "bash"
+"#,
+            class_dir = class_dir.display(),
+        ),
+    )
+    .expect("write profile");
+
+    let connect = format!(
+        r#"proxy=${{HTTPS_PROXY#http://}}
+ph=${{proxy%%:*}}
+pp=${{proxy##*:}}
+exec 3<>/dev/tcp/$ph/$pp
+printf 'CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n' "{peer_name}:9001" "{peer_name}:9001" >&3
+head -1 <&3
+echo done"#
+    );
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).expect("state dir");
+    fn run(args: &[&str], state: &Path) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agentjail"));
+        command
+            .args(args)
+            .env_remove("AGENTJAIL_PODMAN")
+            .env("AGENTJAIL_STATE_DIR", state)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+    let profile_arg = profile_path.to_str().expect("path").to_string();
+
+    // 1. A normal run that borrows the network.
+    let output = run(
+        &[
+            "run",
+            &profile_arg,
+            "--network",
+            &shared,
+            "--",
+            "bash",
+            "-lc",
+            &connect,
+        ],
+        &state,
+    )
+    .output()
+    .expect("run agentjail");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "the borrowing run failed: stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stdout.contains("200") && stdout.contains("done"),
+        "the gateway did not reach the peer over the borrowed leg: {stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("borrowed network {shared:?}")),
+        "the run did not say it was borrowing the network: {stderr}"
+    );
+    assert!(
+        network_exists(&shared),
+        "the finished run removed the borrowed network {shared:?}"
+    );
+    let peer_after = started_at(&peer_name);
+    assert_eq!(
+        peer_after, peer_started,
+        "the finished run restarted or replaced the peer container"
+    );
+    let attached = containers_on_network(&shared);
+    assert_eq!(
+        attached,
+        vec![peer_name.clone()],
+        "after a finished run the borrowed network must carry its own container only, found {attached:?}"
+    );
+    println!("after a finished run: network {shared} exists, peer {peer_name} still at {peer_after}, attached {attached:?}");
+
+    // 2. A run whose launcher is SIGKILLed: nothing cleans up, and the borrowed
+    // network and its peer must still be intact.
+    let mut child = run(
+        &[
+            "run",
+            &profile_arg,
+            "--network",
+            &shared,
+            "--",
+            "bash",
+            "-lc",
+            "sleep 5",
+        ],
+        &state,
+    )
+    .spawn()
+    .expect("spawn agentjail");
+    let killed_pid = child.id();
+    let jail_name = format!("agentjail-borrowed-egress-{killed_pid}");
+    let class_network = format!("agentjail-borrowed-egress-{killed_pid}-{class}");
+    assert!(
+        wait_for_exact_container(&jail_name, Duration::from_secs(90)),
+        "the killed run's jail never started"
+    );
+    let killed = Command::new("kill")
+        .args(["-9", &killed_pid.to_string()])
+        .status()
+        .expect("kill the launcher");
+    assert!(killed.success(), "cannot SIGKILL the launcher");
+    let _ = child.wait();
+
+    // The jail container is `--rm`, so it goes when its command ends; the run's
+    // own class network and gateway are what a killed run leaves behind for the
+    // next run of the same profile to prune.
+    assert!(
+        wait_for_container_gone(&jail_name, Duration::from_secs(60)),
+        "the killed run's jail container never went away"
+    );
+    assert!(
+        network_exists(&shared),
+        "a SIGKILLed run took the borrowed network {shared:?} with it"
+    );
+    let peer_after_kill = started_at(&peer_name);
+    assert_eq!(
+        peer_after_kill, peer_started,
+        "a SIGKILLed run restarted or replaced the peer container"
+    );
+    let attached_after_kill = containers_on_network(&shared);
+    println!(
+        "after a SIGKILLed run: network {shared} exists, peer {peer_name} still at \
+         {peer_after_kill}, attached {attached_after_kill:?} (the killed run's gateway is the \
+         documented leftover the next run prunes)"
+    );
+    assert!(
+        attached_after_kill.contains(&peer_name),
+        "the peer came off the borrowed network: {attached_after_kill:?}"
+    );
+
+    // 3. The next run of the same profile is the documented backstop: it prunes
+    // the killed run's leftovers, and again leaves the borrowed network as it
+    // found it.
+    let output = run(
+        &[
+            "run",
+            &profile_arg,
+            "--network",
+            &shared,
+            "--",
+            "bash",
+            "-lc",
+            &connect,
+        ],
+        &state,
+    )
+    .output()
+    .expect("run agentjail");
+    assert!(
+        output.status.success(),
+        "the run after the SIGKILL failed: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !network_exists(&class_network),
+        "the killed run's own class network {class_network:?} was not pruned"
+    );
+    assert!(
+        network_exists(&shared),
+        "a run after the SIGKILL removed the borrowed network"
+    );
+    let peer_final = started_at(&peer_name);
+    assert_eq!(
+        peer_final, peer_started,
+        "the peer was restarted across the whole sequence"
+    );
+    let attached_final = containers_on_network(&shared);
+    assert_eq!(
+        attached_final,
+        vec![peer_name.clone()],
+        "the borrowed network must end with its own container only, found {attached_final:?}"
+    );
+    println!(
+        "after the backstop run: network {shared} exists, peer {peer_name} still at {peer_final}, \
+         attached {attached_final:?}"
+    );
+
+    let _ = podman(&["rm", "-f", &peer_name]);
+    remove_network(&shared);
+}
