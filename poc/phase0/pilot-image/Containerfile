@@ -1,0 +1,33 @@
+# Pilot Pentester image for OpenShell: pinned existing image plus adapted
+# OpenShell-compatible shims and image-baked read-only Pi config/skills.
+# No secrets are copied into this image.
+FROM localhost/orca-pentester:1
+
+USER 0:0
+RUN mkdir -p /sandbox/pi-agent/extensions /sandbox/sessions /sandbox/memory
+
+COPY shims/orca.js /usr/local/bin/orca
+COPY shims/mail.js /usr/local/bin/mail
+COPY shims/secret.js /usr/local/bin/secret
+RUN chmod 755 /usr/local/bin/orca /usr/local/bin/mail /usr/local/bin/secret
+
+# Config/skills live under a root-owned sticky directory so the sandbox user can
+# create runtime files/locks/sessions but cannot modify or replace the baked
+# tool surface (mcp.json, settings.json, skills, extensions).
+COPY pilot-image/pi-config/ /sandbox/pi-agent/
+RUN chown -R root:root /sandbox/pi-agent \
+ && chmod 1777 /sandbox/pi-agent \
+ && chmod 0444 /sandbox/pi-agent/mcp.json /sandbox/pi-agent/settings.json \
+ && chown -R root:root /sandbox/pi-agent/skills \
+ && chmod -R a-w,a+rX /sandbox/pi-agent/skills \
+ && chmod 0555 /sandbox/pi-agent/extensions \
+ && chown 10000:10000 /sandbox/sessions /sandbox/memory \
+ && chmod 0700 /sandbox/sessions /sandbox/memory \
+ && ln -s /sandbox/sessions /sandbox/pi-agent/sessions \
+ && ln -s /sandbox/memory /sandbox/pi-agent/memory
+
+USER 10000:10000
+ENV PI_CODING_AGENT_DIR=/sandbox/pi-agent \
+    PI_SKIP_VERSION_CHECK=1 \
+    PI_TELEMETRY=0
+WORKDIR /sandbox

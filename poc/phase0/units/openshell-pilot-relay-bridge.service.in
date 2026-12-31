@@ -1,0 +1,21 @@
+# Additive sidecar on orca-stack: https://host.openshell.internal:18789/relay -> live relay-tls:8789.
+# Published on host loopback only; relay-tls and agentjail containers are never modified or restarted.
+[Unit]
+Description=OpenShell pilot relay bridge sidecar (127.0.0.1:18789 -> relay-tls:8789 on orca-stack)
+Documentation=file://@REPO@/OPENSHELL-POC.md
+After=network-online.target podman.socket
+Wants=network-online.target podman.socket
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/podman rm -f openshell-relay-bridge
+ExecStart=/usr/bin/podman run --rm --name openshell-relay-bridge --network orca-stack --publish 127.0.0.1:18789:18789 --userns=keep-id --security-opt label=disable --security-opt=no-new-privileges --cap-drop=ALL --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=8m --memory=128m --pids-limit=64 --env PYTHONDONTWRITEBYTECODE=1 --volume @PILOT@/pki/server.pem:/certs/server.pem:ro --volume @PILOT@/pki/server.key:/certs/server.key:ro --volume @LIVE_RELAY_CA@:/certs/live-relay-ca.pem:ro @RELAY_BRIDGE_IMAGE@ --bind 0.0.0.0 --port 18789 --backend-host relay-tls --backend-port 8789 --backend-server-name relay-tls --cert /certs/server.pem --key /certs/server.key --ca /certs/live-relay-ca.pem
+ExecStop=/usr/bin/podman stop -t 8 openshell-relay-bridge
+Restart=always
+RestartSec=2
+TimeoutStartSec=60
+TimeoutStopSec=20
+UMask=0077
+
+[Install]
+WantedBy=default.target

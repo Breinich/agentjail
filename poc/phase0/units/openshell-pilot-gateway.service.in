@@ -1,0 +1,27 @@
+# OpenShell pilot mTLS gateway (loopback-only, telemetry off).
+[Unit]
+Description=OpenShell pilot mTLS gateway (127.0.0.1:17672)
+Documentation=file://@REPO@/OPENSHELL-POC.md
+After=network-online.target podman.socket openshell-pilot-broker-front.service openshell-pilot-relay-bridge.service
+Wants=network-online.target podman.socket openshell-pilot-broker-front.service openshell-pilot-relay-bridge.service
+
+[Service]
+Type=simple
+Environment=HOME=%h
+Environment=XDG_CONFIG_HOME=@PILOT@/config
+Environment=XDG_STATE_HOME=@PILOT@/state
+Environment=XDG_DATA_HOME=@PILOT@/data
+Environment=LD_LIBRARY_PATH=@PILOT@/lib
+Environment=OPENSHELL_TELEMETRY_ENABLED=false
+Environment=OPENSHELL_LOCAL_TLS_DIR=@PILOT@/tls
+ExecStart=@PILOT@/bin/openshelld --config @PILOT@/etc/gateway.toml --db-url sqlite:@PILOT@/state/openshell.db
+ExecStop=@REPO@/poc/phase0/pilot-sandbox-lifecycle.sh stop
+ExecStartPost=@REPO@/poc/phase0/pilot-sandbox-lifecycle.sh ensure
+Restart=always
+RestartSec=2
+TimeoutStartSec=90
+TimeoutStopSec=30
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,27 @@
+# OpenShell gateway config for the POC, rendered by run-poc.sh.
+# @POC@ and @UID@ are substituted at render time. Kept outside the worktree and
+# outside ~/.config/openshell so the live agentjail setup is untouched.
+[openshell]
+version = 2
+
+[openshell.gateway]
+name = "openshell-poc"
+bind_address = "127.0.0.1:17670"
+log_level = "info"
+compute_driver = "podman"
+# POC only: loopback plaintext with unauthenticated local dev.
+# A production cutover uses mTLS + a client CA (see OPENSHELL-POC.md).
+disable_tls = true
+
+[openshell.gateway.auth]
+allow_unauthenticated_users = true
+
+# Trust the POC broker CA for supervisor-side TLS to the stand-in broker.
+[openshell.supervisor.network]
+additional_ca_bundle = "@POC@/pki/ca.pem"
+
+[openshell.drivers.podman]
+socket_path = "/run/user/@UID@/podman/podman.sock"
+network_name = "openshell-poc"
+image_pull_policy = "if_not_present"
+sandbox_runtime_path = "@POC@/bin/openshell-sandbox"

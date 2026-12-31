@@ -1,0 +1,217 @@
+--- a/pi-launch
++++ b/pi-launch
+@@ -53,6 +53,7 @@
+ from __future__ import annotations
+ 
+ import argparse
++import hashlib
+ import json
+ import os
+ import shlex
+@@ -96,6 +97,18 @@
+     or shutil.which("agentjail")
+     or "/tmp/agentjail-src/target/x86_64-unknown-linux-musl/release/agentjail"
+ )
++OPENSHELL_PILOT_ROOT = Path(
++    os.environ.get("OPENSHELL_PILOT_ROOT") or (HOME / ".local" / "share" / "openshell-pilot")
++)
++OPENSHELL_BIN = (
++    os.environ.get("OPENSHELL_BIN")
++    or shutil.which("openshell")
++    or str(OPENSHELL_PILOT_ROOT / "bin" / "openshell")
++)
++OPENSHELL_SANDBOX = os.environ.get("ORCA_SANDBOX_OPENSHELL_SANDBOX") or "pentester"
++# Explicit rollback to agentjail for Pentester: touch this file (or set
++# ORCA_SANDBOX_PENTESTER_BACKEND=agentjail, or pass --orca-backend agentjail).
++PENTESTER_ROLLBACK_FLAG = HOME / ".orca" / "openshell-pentester-rollback"
+ FUSE_PREFIXES = ("/tmp/.mount_orca-",)
+ 
+ # Named exemptions: bots that stay on the host by design, not by a missing profile.
+@@ -446,6 +459,108 @@
+     return None
+ 
+ 
++def pentester_backend(explicit: str | None = None) -> str:
++    """Which sandbox backend Pentester runs on: openshell (default) or agentjail."""
++    for value in (explicit, os.environ.get("ORCA_SANDBOX_PENTESTER_BACKEND")):
++        choice = (value or "").strip().lower()
++        if choice in ("openshell", "agentjail"):
++            return choice
++    if PENTESTER_ROLLBACK_FLAG.exists():
++        return "agentjail"
++    return "openshell"
++
++
++def openshell_env() -> dict[str, str]:
++    env = dict(os.environ)
++    pilot_config = OPENSHELL_PILOT_ROOT / "config"
++    if (pilot_config / "openshell" / "active_gateway").is_file():
++        env["XDG_CONFIG_HOME"] = str(pilot_config)
++    env.setdefault("OPENSHELL_TELEMETRY_ENABLED", "false")
++    return env
++
++
++def stage_for_openshell(raw: str, env: dict[str, str], dry_run: bool) -> tuple[list[str], str]:
++    """Stage a host path the sandbox cannot mount, and return (audit, in-sandbox path)."""
++    src = Path(raw)
++    if not src.exists():
++        resolved = resolve_once(raw)
++        root = fuse_root(raw)
++        if root is not None and resolved.exists() and is_under(resolved, root) and resolved != root:
++            src = resolved
++        else:
++            raise Refusal(
++                f"refusing host path {raw}: it does not exist and OpenShell has no host bind mounts "
++                "(bake it into the sandbox image or pass a path the sandbox can see)"
++            )
++    digest = hashlib.sha256(str(src).encode("utf-8")).hexdigest()[:12]
++    name = src.name or "item"
++    dest = f"/sandbox/pi-agent/orca/{digest}" if src.is_dir() else f"/sandbox/pi-agent/orca/{digest}/{name}"
++    in_sandbox = f"{dest}/{name}" if src.is_dir() else dest
++    audit = [f"stage {raw} -> {in_sandbox} (upload for OpenShell sandbox)"]
++    if not dry_run:
++        if not Path(OPENSHELL_BIN).is_file() and not shutil.which(OPENSHELL_BIN):
++            raise Refusal(f"no openshell CLI at {OPENSHELL_BIN}")
++        result = subprocess.run(
++            [OPENSHELL_BIN, "sandbox", "upload", "--no-git-ignore", OPENSHELL_SANDBOX, str(src), dest],
++            env=env,
++            stdout=subprocess.DEVNULL,
++            stderr=subprocess.PIPE,
++            text=True,
++        )
++        if result.returncode != 0:
++            raise Refusal(
++                f"openshell sandbox upload failed for {raw}: {(result.stderr or '').strip()[:200]}"
++            )
++    return audit, in_sandbox
++
++
++def launch_pentester_openshell(pi_args: list[str], session: str | None, workspace: str | None, dry_run: bool) -> int:
++    """Run the Pentester bot's pi inside the named OpenShell sandbox."""
++    if not (Path(OPENSHELL_BIN).is_file() or shutil.which(OPENSHELL_BIN)):
++        raise Refusal(f"no openshell CLI at {OPENSHELL_BIN}")
++    env = openshell_env()
++    path_flags = {
++        "--append-system-prompt", "--extension", "-e", "--skill", "--session", "--session-dir",
++        "--prompt-template", "--theme",
++    }
++    forwarded: list[str] = []
++    audit: list[str] = []
++    staged: dict[str, str] = {}
++    i = 0
++    while i < len(pi_args):
++        arg = pi_args[i]
++        forwarded.append(arg)
++        if arg in path_flags and i + 1 < len(pi_args):
++            value = pi_args[i + 1]
++            i += 1
++            if value.startswith("/"):
++                if value not in staged:
++                    lines, staged[value] = stage_for_openshell(value, env, dry_run)
++                    audit.extend(lines)
++                forwarded.append(staged[value])
++            else:
++                forwarded.append(value)
++        i += 1
++    command = [
++        OPENSHELL_BIN, "sandbox", "exec", "-n", OPENSHELL_SANDBOX,
++        "--no-tty", "--no-login-shell", "--workdir", "/sandbox", "--", "pi", *forwarded,
++    ]
++    log = (
++        f"orca-sandbox: bot=pentester session={session or '-'} workspace={workspace} "
++        f"backend=openshell sandbox={OPENSHELL_SANDBOX} decision={'dry-run' if dry_run else 'allow'}"
++    )
++    stream = sys.stdout if dry_run else sys.stderr
++    print(log, file=stream)
++    for line in audit:
++        print(f"  {line}" if dry_run else f"orca-sandbox: {line}", file=stream)
++    if dry_run:
++        print("argv:", file=stream)
++        print("  " + " ".join(shlex.quote(part) for part in command), file=stream)
++        return 0
++    _dbg(f"exec={command[0]} args={len(command)} backend=openshell")
++    return run_with_pipes(command, env=env)
++
++
+ def passthrough(
+     pi_args: list[str],
+     session: str | None,
+@@ -490,7 +605,7 @@
+         pass
+ 
+ 
+-def run_with_pipes(command: list[str]) -> int:
++def run_with_pipes(command: list[str], env: dict[str, str] | None = None) -> int:
+     """Run the jail with its own pipes and pump our stdio through them.
+ 
+     The harness hands us its stdio as *sockets* (both descriptors are socket
+@@ -506,6 +621,7 @@
+         stderr=subprocess.PIPE,  # teed to our stderr and the debug log
+         bufsize=0,
+         close_fds=True,
++        env=env,
+     )
+ 
+     def pump_in() -> None:
+@@ -588,6 +704,8 @@
+                         help="override the profile file")
+     parser.add_argument("--orca-require-jail", dest="require_jail", action="store_true",
+                         help="refuse a non-bot session instead of passing it through to plain pi")
++    parser.add_argument("--orca-backend", dest="backend", choices=("openshell", "agentjail"),
++                        help="override the Pentester sandbox backend for this launch")
+     _dbg(f"argv={argv!r} session={os.environ.get('ORCA_AGENT_SESSION_ID')!r} cwd={os.getcwd()} ppid={os.getppid()}")
+     options, forwarded = parser.parse_known_args(argv)
+ 
+@@ -603,6 +721,7 @@
+         # "dispatch:<id>" when a worker was resolved through the dispatch that
+         # started it. It is in the audit line because it changes the answer.
+         via = "session"
++        bot_session: str | None = None
+         if options.bot:
+             bot = {"name": options.bot, "folderWorkspaceId": "override"}
+             workspace_id = "override"
+@@ -622,21 +741,22 @@
+             )
+ 
+         # ---- case 1/2: it is a bot, so it must have a profile or not run at all.
+-        profile_path = options.profile or (PROFILE_DIR / f"{slug(bot['name'])}.toml")
+         bot_slug = slug(bot["name"])
++        # The CTO / AI Assisted Environment Manager is never sandboxed, even if a
++        # profile with its name is ever added: the exemption is checked first.
++        exemption = EXEMPT_BOTS.get(bot_slug)
++        if exemption:
++            return passthrough(
++                pi_args,
++                session_id,
++                bot_slug,
++                "manager-exempt",
++                "exempt" if strict else "lax",
++                [f"exempt {bot_slug}: {exemption}"],
++                options.dry_run,
++            )
++        profile_path = options.profile or (PROFILE_DIR / f"{bot_slug}.toml")
+         if not profile_path.is_file():
+-            exemption = EXEMPT_BOTS.get(bot_slug)
+-            if exemption:
+-                # ---- named exemption: host-side by design, in every mode.
+-                return passthrough(
+-                    pi_args,
+-                    session_id,
+-                    bot_slug,
+-                    "manager-exempt",
+-                    "exempt" if strict else "lax",
+-                    [f"exempt {bot_slug}: {exemption}"],
+-                    options.dry_run,
+-                )
+             if strict:
+                 raise Refusal(
+                     f"bot {bot_slug} has no profile at {profile_path} and --require-jail "
+@@ -670,6 +790,8 @@
+         if pi_args[:1] == ["pi"]:
+             # Orca passes arguments, not the binary; a repeated "pi" would become a prompt.
+             pi_args = pi_args[1:]
++        if bot_slug == "pentester" and pentester_backend(options.backend) == "openshell":
++            return launch_pentester_openshell(pi_args, session_id, workspace_id, options.dry_run)
+         forwarded, audit = plan_args(pi_args, profile, in_jail_state, host_state)
+ 
+         secrets_flag = []

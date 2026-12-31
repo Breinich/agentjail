@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "homelab-broker": {
+      "url": "https://host.openshell.internal:18788/mcp",
+      "headers": {
+        "Authorization": "!sh -c 'printf \"Bearer %s\" \"$BROKER_TOKEN\"'"
+      },
+      "exposure": "codemode",
+      "description": "Read-only homelab infrastructure broker"
+    }
+  }
+}
