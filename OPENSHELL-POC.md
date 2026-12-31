@@ -312,7 +312,7 @@ cp -a ~/.local/libexec/orca-sandbox/pi-launch.pre-openshell \
 
 - Branch: `Breinich/openshell-eval-spike` (worktree `/home/bajnok/orca/workspaces/agentjail/snakehead`); **no PR opened or merged**.
 - New/changed productionization files: `poc/phase0/units/openshell-pilot-{gateway,broker-front,relay-bridge}.service.in`, `poc/phase0/{install-units.sh,uninstall-units.sh,pilot-sandbox-lifecycle.sh,build-relay-bridge-image.sh}`, `poc/phase0/fronts/{Containerfile,relay_http_front.py}`, `poc/phase0/cutover/pi-launch-openshell.patch`, updated `poc/phase0/{common.sh,start-pilot.sh,stop-pilot.sh,probe-allowed.sh}`, `policies/*`, `poc/*`, `OPENSHELL-POC.md`.
-- **Code commit: `CODE_COMMIT_PLACEHOLDER`** (recorded in the follow-up docs commit; pushed to `origin/Breinich/openshell-eval-spike`). No secrets, keys, tokens, DBs or logs are in the commit; `git status` contains only OpenShell files.
+- **Code commit: `318e5696c37f6bc35ff0b581198ce97d8f89cba5`** (recorded in the follow-up docs commit; pushed to `origin/Breinich/openshell-eval-spike`). No secrets, keys, tokens, DBs or logs are in the commit; `git status` contains only OpenShell files.
 - Host-side generated (not in repo): `$HOME/.local/share/openshell-pilot/**` (key state 0600/0700), systemd user units in `~/.config/systemd/user/openshell-pilot-*.service`, loopback listeners `17672/18788/18789`, sidecar container `openshell-relay-bridge` on `orca-stack`, sandbox container/volumes and images `localhost/openshell-pentester-pilot:1` + `localhost/openshell-relay-bridge:1`. No `~/.config/openshell`.
 
 ### Remaining gaps before/after cutover
