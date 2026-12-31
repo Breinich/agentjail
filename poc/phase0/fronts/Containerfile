@@ -1,0 +1,9 @@
+# Additive relay bridge sidecar for the OpenShell pilot. No certificates, keys
+# or secrets are baked into this image; they are mounted read-only at runtime.
+FROM docker.io/library/python:3.13-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1
+WORKDIR /app
+COPY relay_http_front.py /app/relay_http_front.py
+USER 1000:1000
+ENTRYPOINT ["python3", "/app/relay_http_front.py"]

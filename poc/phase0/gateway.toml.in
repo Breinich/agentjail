@@ -1,0 +1,31 @@
+# Production-style OpenShell pilot gateway (mTLS, loopback-only, telemetry off).
+# Rendered by start-pilot.sh; @PILOT@ and @UID@ are substituted.
+[openshell]
+version = 2
+
+[openshell.gateway]
+name = "openshell-pilot"
+bind_address = "127.0.0.1:17672"
+log_level = "info"
+compute_driver = "podman"
+guest_tls_ca = "@PILOT@/tls/ca.crt"
+
+[openshell.gateway.tls]
+cert_path = "@PILOT@/tls/server/tls.crt"
+key_path = "@PILOT@/tls/server/tls.key"
+client_ca_path = "@PILOT@/tls/ca.crt"
+
+[openshell.gateway.mtls_auth]
+enabled = true
+
+# Trusts the additive TLS fronts for host.openshell.internal (broker + relay).
+[openshell.supervisor.network]
+additional_ca_bundle = "@PILOT@/pki/ca.pem"
+
+[openshell.drivers.podman]
+socket_path = "/run/user/@UID@/podman/podman.sock"
+network_name = "openshell-pilot"
+image_pull_policy = "if_not_present"
+sandbox_runtime_path = "@PILOT@/bin/openshell-sandbox"
+# Match agentjail's pids=128 ceiling for the pilot workload containers.
+sandbox_pids_limit = 128

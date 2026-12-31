@@ -1,0 +1,16 @@
+# OpenShell pilot broker TLS front: https://host.openshell.internal:18788 -> real broker 127.0.0.1:8787.
+[Unit]
+Description=OpenShell pilot broker TLS front (127.0.0.1:18788 -> 127.0.0.1:8787)
+Documentation=file://@REPO@/OPENSHELL-POC.md
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 @REPO@/poc/phase0/fronts/broker_tls_front.py --bind 127.0.0.1 --port 18788 --upstream-port 8787 --cert @PILOT@/pki/server.pem --key @PILOT@/pki/server.key
+Restart=always
+RestartSec=1
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

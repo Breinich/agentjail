@@ -1,0 +1,30 @@
+# Example OpenShell provider profile for a per-bot broker token.
+# Imported/attached only by the optional credential-injection test; the default
+# POC probes run without a provider. `binaries` must match the sandbox image.
+id: poc-broker
+display_name: POC Broker MCP
+description: Per-bot broker bearer token for the stand-in MCP endpoint
+credentials:
+  - name: broker_token
+    description: Per-bot broker token
+    env_vars: [BROKER_TOKEN]
+    required: true
+    auth_style: bearer
+    header_name: authorization
+discovery:
+  credentials: [broker_token]
+endpoints:
+  - host: host.openshell.internal
+    port: 18888
+    path: /mcp
+    protocol: mcp
+    enforcement: enforce
+    mcp:
+      versions: ["2025-11-25"]
+    rules:
+      - allow: { method: initialize }
+      - allow: { method: notifications/initialized }
+      - allow: { method: tools/call, tool: broker_status }
+binaries:
+  - /usr/local/bin/node
+  - /usr/bin/curl
